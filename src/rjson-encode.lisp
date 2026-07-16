@@ -63,7 +63,7 @@ the initialization data object.
   (:method ((obj number)) (declare (ignore obj)) nil)
   (:method ((obj hash-table)) (declare (ignore obj)) t)
   (:method ((object (eql t))) (declare (ignore object)) nil)
-  (:method ((object (eql 'ps:true))) (declare (ignore object)) nil)
+  (:method ((object (eql 'ps::true))) (declare (ignore object)) nil)
   (:method ((object (eql 'ps:false))) (declare (ignore object)) nil))
 
 (defgeneric represent-rjson (object)
@@ -145,7 +145,7 @@ represent-rjson methods."
   (declare (ignore true))
   t)
 
-(defmethod represent-rjson ((true (eql 'ps:true)))
+(defmethod represent-rjson ((true (eql 'ps::true)))
   (declare (ignore true))
   t)
 
