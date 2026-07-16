@@ -19,16 +19,16 @@
   (let ((xref-table (create)))
     (let ((global::rjalloc
 	   (lambda (tag type)
-	     (return (setf (getprop xref-table tag)
-			   (funcall (getprop *type-table* type 'alloc))))))
+	     (setf (getprop xref-table tag)
+		   (funcall (getprop *type-table* type 'alloc)))))
 	  (global::rjconstruct
 	   (lambda (type arg-obj)
-	     (return (funcall (getprop *type-table* type 'construct) arg-obj))))
+	     (funcall (getprop *type-table* type 'construct) arg-obj)))
 	  (global::rjinit
 	   (lambda (tag init-obj)
-	     (return (setf (getprop xref-table tag)
-			   (funcall (getprop *type-table* type 'init) init-obj)))))
+	     (setf (getprop xref-table tag)
+		   (funcall (getprop *type-table* type 'init) init-obj))))
 	  (global::rjdecl
-	   (lambda (tag value) (return (setf (getprop xref-table tag) value))))
-	  (global::rjref (lambda (tag) (return (getprop xref-table tag)))))
-      (return (eval (+ "(" rjson-text ")"))))))
+	   (lambda (tag value) (setf (getprop xref-table tag) value)))
+	  (global::rjref (lambda (tag) (getprop xref-table tag))))
+      (eval (+ "(" rjson-text ")")))))
