@@ -20,7 +20,7 @@ the given type.
 
 INIT-FN is a function that takes two arguments: the allocated object, and an object with
 keys and values, and returns a fully-constructed object."
-  (setf (slot-value *type-table* type)
+  (setf (getprop *type-table* type)
 	(create 'construct construct-fn
 		'alloc alloc-fn
 		'init init-fn)))
@@ -42,34 +42,34 @@ code."
    (let ((tag-to-type (create)))
     (let* ((jsns::rjalloc
 	    (lambda (tag type &rest rest)
-	      (setf (slot-value tag-to-type tag) type)
-	      (let ((table-entry (slot-value *type-table* type)))
+	      (setf (getprop tag-to-type tag) type)
+	      (let ((table-entry (getprop *type-table* type)))
 		(if table-entry
-		    (return (setf (slot-value xref-table tag)
-				  (apply (slot-value table-entry 'alloc) rest)))
+		    (return (setf (getprop xref-table tag)
+				  (apply (getprop table-entry 'alloc) rest)))
 		    (ps:throw (+ "No entry in type table for type " type))))))
 	   (jsns::rjconstruct
 	    (lambda (type alloc-arg arg-obj)
-	      (let ((table-entry (slot-value *type-table* type)))
+	      (let ((table-entry (getprop *type-table* type)))
 		(if table-entry
-		    (return (if (slot-value table-entry 'construct)
-				(funcall (slot-value table-entry 'construct) arg-obj)
-				(funcall (slot-value table-entry 'init)
-				   (funcall (slot-value table-entry 'alloc) alloc-arg)
+		    (return (if (getprop table-entry 'construct)
+				(funcall (getprop table-entry 'construct) arg-obj)
+				(funcall (getprop table-entry 'init)
+				   (funcall (getprop table-entry 'alloc) alloc-arg)
 				   arg-obj)))
 		    (ps:throw (+ "No entry in type table for type " type))))))
 
 	   (jsns::rjinit
 	    (lambda (tag init-obj)
-	      (let ((alloced-object (slot-value xref-table tag)))
-		(return (setf (slot-value xref-table tag)
-			      (or (funcall (slot-value *type-table* (slot-value tag-to-type tag) 'init)
+	      (let ((alloced-object (getprop xref-table tag)))
+		(return (setf (getprop xref-table tag)
+			      (or (funcall (getprop *type-table* (getprop tag-to-type tag) 'init)
 					   alloced-object
 					   init-obj)
 				  alloced-object))))))
 	   (jsns::rjdecl
-	    (lambda (tag value) (return (setf (slot-value xref-table tag) value))))
-	   (jsns::rjref (lambda (tag) (return (slot-value xref-table tag)))))
+	    (lambda (tag value) (return (setf (getprop xref-table tag) value))))
+	   (jsns::rjref (lambda (tag) (return (getprop xref-table tag)))))
       (let ((evaled-object (js-global::eval (+ "(" rjson-text ")") )))
-	(return (slot-value evaled-object :content))))))
+	(return (getprop evaled-object :content))))))
 
