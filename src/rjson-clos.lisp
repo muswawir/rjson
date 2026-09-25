@@ -33,10 +33,11 @@ is all slots of the class."))
 not the object itself."))
 
 (defmethod represent-rjson-slot ((object standard-object) slot)
-  (let ((value
-	 (if (c2mop:slot-boundp-using-class (class-of object) object slot)
-	     (c2mop:slot-value-using-class (class-of object) object slot)
-	     'undefined))
+  (let* ((class (class-of object))
+	 (value
+	  (if (c2mop:slot-boundp-using-class class object slot)
+	      (c2mop:slot-value-using-class class object slot)
+	      'undefined))
 	(key (or (first (c2mop:slot-definition-initargs slot))
 		 (c2mop:slot-definition-name slot))))
     (if (or ;(null value)

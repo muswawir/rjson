@@ -1,5 +1,5 @@
 (in-package :rjson-tests)
-(in-suite :rjson-tests)
+(stefil:in-suite rjson-tests)
 
 (defclass person ()
   ((first-name :initarg :first-name :initform nil)

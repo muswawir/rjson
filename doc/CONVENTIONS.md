@@ -1,0 +1,40 @@
+# RJSON conventions (encode hot path)
+
+## Cost model (measured, SBCL 2.6.8)
+
+Encoding N xref-able objects is O(N) time: `register-xref-object`
+looks the object up by identity in the session's EQ table and appends
+one `history-entry` struct to the tag vector. The old linear `find`
+over the vector was O(N^2) (70.7 ms/op at N=2000 shared objects, now
+4.0 ms/op; allocation within a few percent, transient per session).
+
+## Session protocol
+
+- `encoding-session` carries two parallel indexes: `history`
+  (object -> entry, EQ) for registration, `history-vector`
+  (reftag -> entry) for serialization. Tags are vector positions,
+  assigned in first-seen order; both indexes publish a new entry
+  *before* its representation is computed, so cyclic objects resolve
+  to their own in-progress entry.
+- `history-entry` is a struct with the historical accessor names
+  (`entry-object`, `entry-paren-form`, `entry-refcount`,
+  `entry-reftag`); construct with `%make-history-entry`.
+- `*rjson-forms*` stays the single dispatch table for `fast-encode`
+  operators (it is user-extensible: new operators work without
+  touching the encoder).
+
+## Generic-function protocol (unchanged)
+
+`represent-rjson` / `represent-rjson-slot` / `represented-slots` /
+`rjson-type` / `rjson-type-of-class` / `rjson-allocation-arguments` /
+`xref-p`. Custom `represent-rjson` methods must call `represent`
+(not `represent-rjson`) on referenced objects so cross-references
+register.
+
+## Macro policy
+
+The macro set is intentionally empty: the protocol above is
+generic functions plus data (`*rjson-forms*`, IR lists), which covers
+every extension point. Same bar as elsewhere: three use sites
+minimum, closure-allocation justification, and an inspected expansion
+before a macro earns its place.

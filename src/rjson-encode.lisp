@@ -81,39 +81,60 @@ object, call REPRESENT with the object as the argument."))
 
 (defclass encoding-session ()
   ((history        :accessor session-history
-                   :initform (make-hash-table)
-		   :documentation "Maps objects to history entries.")
+                   ;; Append-mostly table (one entry per xref-able
+                   ;; object, never removed): 4x growth keeps rehash
+                   ;; passes at O(log4 N) instead of O(log1.5 N),
+                   ;; while small encodes (no rehash) pay nothing.
+                   :initform (make-hash-table :test 'eq
+                                              :rehash-size 4.0)
+		   :documentation "Maps xref-able objects to history entries by
+identity. EQ matches the old linear FIND exactly: every object for
+which XREF-P holds (hash-tables, sequences, CLOS instances, other
+non-scalar objects) compares by identity under both EQL and EQ —
+numbers are never xref-able, symbols error, null is excluded.")
    (history-vector :accessor session-history-vector
                    :initform (make-array 10 :fill-pointer 0 :adjustable t)
-		   :documentation "Array of history entries."))
+		   :documentation "Array of history entries, indexed by reftag."))
   (:documentation "An environmental object for encoding a set of stuff to RJSON."))
 
-(defclass history-entry ()
-  ((object    :accessor entry-object :initform nil :initarg :object)
-   (parenform :accessor entry-paren-form :initform nil :initarg :parenform)
-   (refcount :accessor entry-refcount :initform 0 :initarg :refcount)
-   (tag :accessor entry-reftag :initarg :tag :type number)))
+(defstruct (history-entry (:conc-name entry-)
+                          (:constructor %make-history-entry
+                              (object reftag)))
+  "One xref-able object seen during an encode. A struct, not a class:
+one per xref-able object, so CLOS instances would dominate small-object
+RAM; accessor names are unchanged (ENTRY-OBJECT, ENTRY-PAREN-FORM,
+ENTRY-REFCOUNT, ENTRY-REFTAG)."
+  (object nil :type t)
+  (paren-form nil :type t)
+  (refcount 0 :type fixnum)
+  (reftag 0 :type fixnum))
 
 (defun register-xref-object (session object &optional (refcount-increase 1))
   "Registers an xref"
   (declare (type (satisfies xref-p) object))
-  (with-accessors ((history-vector session-history-vector))
+  (with-accessors ((history session-history)
+		   (history-vector session-history-vector))
     session
     (let ((entry
-	   ;; find the object in the history vector or create a new entry
-	   (or (find object history-vector :key #'entry-object)
-	       (progn
-		 ;; 1. create the entry.
-		 (let ((entry
-			(make-instance 'history-entry
-				       :object object :tag (fill-pointer history-vector))))
-		   ;; 2. push it onto the vector
-		   (vector-push-extend entry history-vector)
-		   ;; 3. set the intermediary represention of it
-		   (setf (entry-paren-form entry) (represent-rjson object))
-		   entry)))))
+	   ;; find the object in the history table or create a new entry.
+	   ;; O(1): the old linear FIND over the vector made encoding
+	   ;; N xref-able objects O(N^2) (sprof: %FIND-POSITION + EQL
+	   ;; dominate shared-structure encodes).
+	   (or (gethash object history)
+	       (let ((entry
+		      ;; 1. create the entry.
+		      (%make-history-entry object (fill-pointer history-vector))))
+		 ;; 2. publish it before representing: REPRESENT-RJSON
+		 ;; recurses into REGISTER-XREF-OBJECT, so a cyclic
+		 ;; object must find its own entry (as with the old
+		 ;; push-before-represent order).
+		 (vector-push-extend entry history-vector)
+		 (setf (gethash object history) entry)
+		 ;; 3. set the intermediary represention of it
+		 (setf (entry-paren-form entry) (represent-rjson object))
+		 entry))))
       (declare (type history-entry entry))
-      ;; increase the refcount 
+      ;; increase the refcount
       (incf (entry-refcount entry) refcount-increase)
       (values
        (entry-reftag entry)
@@ -176,12 +197,11 @@ represent-rjson methods."
   (let* ((*encoding-session* session)
 	 ;; parenscript form (intermediate representation) of the object
 	 (ir-form (represent object)) 
-	 ;; objects where refcount > 1
+	 ;; objects where refcount > 1 (one pass, one list)
 	 (multiref-entries
-	  (remove nil (map 'list #'(lambda (entry)
-				     (declare (type history-entry entry))
-				     (when (< 1 (entry-refcount entry)) entry))
-			   (session-history-vector session))))
+	  (loop for entry across (session-history-vector session)
+		when (< 1 (entry-refcount entry))
+		  collect entry))
 	 ;; parenscript forms for allocating multiply-referenced objects 
 	 (alloc-forms (mapcar #'(lambda (entry)
 				  (declare (type history-entry entry))
@@ -244,7 +264,17 @@ This take place after the initial history bookeeping has been performed."
 
 (defun fast-encode-funcall (stream func-name &rest args)
   "Encodes a function call."
-  (write-string (string-downcase (string func-name)) stream)
+  ;; Lowercase the name char by char: identical bytes to
+  ;; (STRING-DOWNCASE (STRING FUNC-NAME)) with no intermediate copy.
+  ;; SYMBOL-NAME aliases (no copy); non-symbol names take the same
+  ;; STRING coercion as before, including its error behavior.
+  (let ((name (typecase func-name
+                (string func-name)
+                (symbol (symbol-name func-name))
+                (t (string func-name)))))
+    (declare (type string name))
+    (loop for ch across name
+          do (write-char (char-downcase ch) stream)))
   (write-char #\( stream)
   (fast-encode-comma-delimited stream args)
   (write-char #\) stream)
