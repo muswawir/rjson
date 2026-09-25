@@ -8,6 +8,18 @@ one `history-entry` struct to the tag vector. The old linear `find`
 over the vector was O(N^2) (70.7 ms/op at N=2000 shared objects, now
 4.0 ms/op; allocation within a few percent, transient per session).
 
+Serializer allocation (same setup, `get-bytes-consed` per encode):
+`fast-encode-*` take one subform list, never `&rest` — `APPLY` into
+`&rest` copied the argument list on every node (sprof:
+`listify_rest_arg`, ~20-25% of encode allocation). `fast-encode-xref`
+emits `rjconstruct`/`rjref` calls directly instead of building and
+re-encoding the lists. Hash N=2000: 410 -> 282 KB/enc (-31%);
+vector N=2000: 287 -> 256 KB/enc (-11%); shared500: 106 -> 73 KB
+(-31%). Encode-side remainder is the IR itself (one list per
+array/object node) plus the output; `with-output-to-string` buffer
+growth dominates string-sink numbers (a sink artifact — sockets do
+not pay it). Output bytes are golden-locked in test/all-tests.lisp.
+
 ## Session protocol
 
 - `encoding-session` carries two parallel indexes: `history`

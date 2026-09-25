@@ -183,7 +183,10 @@ represent-rjson methods."
 		 (push key create-args)
 		 (push (represent value) create-args))
 	     object)
-    (apply #'list 'create (nreverse create-args))))
+    ;; LIST* (what this backquote compiles to), not APPLY of LIST:
+    ;; APPLY copies the argument list into a fresh &rest list, doubling
+    ;; this node's allocation (sprof: listify_rest_arg).
+    `(create ,@(nreverse create-args))))
 
 (defmethod rjson-allocation-arguments (object)
   "By default do not pass any extra arguments."
@@ -223,8 +226,14 @@ represent-rjson methods."
 
 ;;;; SEXP form serializer
 
-;;; fast-encode-* functions take a stream as the first argument and then sexp forms
-;;; as arguments.  The *rjson-forms* alist maps operators to fast-encode functions
+;;; fast-encode-* functions take a stream as the first argument and one
+;;; subform LIST as the second — never &rest: APPLY into &rest copies
+;;; the argument list on every node (sprof: listify_rest_arg was ~20%
+;;; of encode allocation on wide arrays/objects).  *rjson-forms* stays
+;;; the single dispatch table (user-extensible per doc/CONVENTIONS.md):
+;;; built-in operators take the list directly, anything else keeps the
+;;; old assoc + APPLY path, so user-registered encoders (called with
+;;; their (stream &rest ...) convention) behave exactly as before.
 (defparameter *rjson-forms*
   `((array . fast-encode-array)
     (create . fast-encode-object)
@@ -235,21 +244,27 @@ represent-rjson methods."
   "Encodes a parenscript form into javascript-compatable notation.
 This take place after the initial history bookeeping has been performed."
   (cond
-    ((and (consp form) (not (null form)))
+    ((consp form)
      (let ((encoder (cdr (assoc (car form) *rjson-forms*))))
-	  (if encoder
-	      (apply encoder stream (rest form))
-	      (apply #'fast-encode-funcall stream form))))
+       (cond ((eq encoder 'fast-encode-array)
+	      (fast-encode-array stream (cdr form)))
+	     ((eq encoder 'fast-encode-object)
+	      (fast-encode-object stream (cdr form)))
+	     ((eq encoder 'fast-encode-xref)
+	      (fast-encode-xref stream (cadr form)))
+	     (encoder
+	      (apply encoder stream (cdr form)))
+	     (t (fast-encode-funcall stream (car form) (cdr form))))))
     (t (json::encode-json form stream))))
 
-(defun fast-encode-array (stream &rest forms)
+(defun fast-encode-array (stream forms)
   "Given a bunch of forms, encodes them as an array."
   (write-char #\[ stream)
   (fast-encode-comma-delimited stream forms)
   (write-char #\] stream)
   (values))
 
-(defun fast-encode-object (stream &rest args)
+(defun fast-encode-object (stream args)
   "Encodes a Javascript object.  Args is a list of keyword arguments (i.e. (:key1 val1
 :key2 val2))."
   (write-char #\{ stream)
@@ -262,12 +277,11 @@ This take place after the initial history bookeeping has been performed."
   (write-char #\} stream)
   (values))
 
-(defun fast-encode-funcall (stream func-name &rest args)
-  "Encodes a function call."
-  ;; Lowercase the name char by char: identical bytes to
-  ;; (STRING-DOWNCASE (STRING FUNC-NAME)) with no intermediate copy.
-  ;; SYMBOL-NAME aliases (no copy); non-symbol names take the same
-  ;; STRING coercion as before, including its error behavior.
+(defun %write-func-name (stream func-name)
+  "Lowercased function-name bytes: identical output to
+\(STRING-DOWNCASE (STRING FUNC-NAME)) with no intermediate copy.
+SYMBOL-NAME aliases (no copy); non-symbol names take the same
+STRING coercion as before, including its error behavior."
   (let ((name (typecase func-name
                 (string func-name)
                 (symbol (symbol-name func-name))
@@ -275,6 +289,11 @@ This take place after the initial history bookeeping has been performed."
     (declare (type string name))
     (loop for ch across name
           do (write-char (char-downcase ch) stream)))
+  (values))
+
+(defun fast-encode-funcall (stream func-name args)
+  "Encodes a function call."
+  (%write-func-name stream func-name)
   (write-char #\( stream)
   (fast-encode-comma-delimited stream args)
   (write-char #\) stream)
@@ -300,17 +319,28 @@ and the stream to write to."
 		     (object entry-object)
 		     (paren-form entry-paren-form))
       entry
-      (fast-encode
-       (cond
-	 ((and (= 1 refcount) type (not (= 5 (mismatch "json:" type))))
-	  `(,*construction-identifier* ,type
-                                       (create ,@(rjson-allocation-arguments (entry-object entry)))
-                                       ,paren-form))
-	 ((and (= 1 refcount))
-	  paren-form)
-	 (t
-	  `(,*xref-identifier* ,reftag)))
-       stream))))
+      ;; The funcall branches emit directly instead of building the
+      ;; (rjconstruct ...) / (rjref ...) lists and re-encoding them:
+      ;; byte-identical (same name bytes, parens and comma separators
+      ;; as fast-encode-funcall), minus ~6 conses per referenced node.
+      (cond
+	((and (= 1 refcount) type (not (= 5 (mismatch "json:" type))))
+	 (%write-func-name stream *construction-identifier*)
+	 (write-char #\( stream)
+	 (fast-encode type stream)
+	 (write-char #\, stream)
+	 (fast-encode-object stream (rjson-allocation-arguments object))
+	 (write-char #\, stream)
+	 (fast-encode paren-form stream)
+	 (write-char #\) stream))
+	((and (= 1 refcount))
+	 (fast-encode paren-form stream))
+	(t
+	 (%write-func-name stream *xref-identifier*)
+	 (write-char #\( stream)
+	 (fast-encode reftag stream)
+	 (write-char #\) stream)))
+      (values))))
 
 (defun encode-rjson-to-string (object &optional (session (make-instance 'encoding-session)))
   "Encodes an object with ENCODE-RJSON and outputs it to a string."
