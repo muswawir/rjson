@@ -107,7 +107,11 @@ ENTRY-REFCOUNT, ENTRY-REFTAG)."
   (object nil :type t)
   (paren-form nil :type t)
   (refcount 0 :type fixnum)
-  (reftag 0 :type fixnum))
+  (reftag 0 :type fixnum)
+  ;; RJSON-TYPE of OBJECT, computed once at registration:
+  ;; FAST-ENCODE-XREF and the alloc-form builder used to re-run
+  ;; the CLOS dispatch for every referenced node.
+  (type nil :type t))
 
 (defun register-xref-object (session object &optional (refcount-increase 1))
   "Registers an xref"
@@ -132,6 +136,7 @@ ENTRY-REFCOUNT, ENTRY-REFTAG)."
 		 (setf (gethash object history) entry)
 		 ;; 3. set the intermediary represention of it
 		 (setf (entry-paren-form entry) (represent-rjson object))
+		 (setf (entry-type entry) (rjson-type object))
 		 entry))))
       (declare (type history-entry entry))
       ;; increase the refcount
@@ -175,13 +180,34 @@ represent-rjson methods."
   'ps:false)
 
 (defmethod represent-rjson((seq sequence))
+  ;; A circular (or dotted) list makes MAP walk its spine forever
+  ;; and exhaust the heap; vectors cannot cycle through MAP this way.
+  ;; LIST-LENGTH is NIL exactly for circular/dotted lists.
+  (when (and (listp seq) (null (list-length seq)))
+    (error "RJSON cannot encode a circular or dotted list"))
   `(array ,@(map 'list #'(lambda (obj) (represent obj)) seq)))
 
+(defun %rjson-key-string (key)
+  "JSON object key for hash KEY: strings pass through, symbols use
+their downcased name (matching the old cl-json rendering). Anything
+else cannot be a JSON property name and signals. Two distinct Lisp
+keys that stringify alike (e.g. :A and \"a\") are a duplicate-key
+error, caught by REPRESENT-RJSON below."
+  (typecase key
+    (string key)
+    (symbol (string-downcase (symbol-name key)))
+    (t (error "RJSON object keys must be strings or symbols, got ~s" key))))
+
 (defmethod represent-rjson ((object hash-table))
-  (let ((create-args (list)))
+  (let ((create-args (list))
+        (seen (make-hash-table :test 'equal)))
     (maphash #'(lambda (key value)
-		 (push key create-args)
-		 (push (represent value) create-args))
+		 (let ((k (%rjson-key-string key)))
+		   (when (gethash k seen)
+		     (error "RJSON object key ~s duplicates an earlier key" k))
+		   (setf (gethash k seen) t)
+		   (push k create-args)
+		   (push (represent value) create-args)))
 	     object)
     ;; LIST* (what this backquote compiles to), not APPLY of LIST:
     ;; APPLY copies the argument list into a fresh &rest list, doubling
@@ -196,7 +222,12 @@ represent-rjson methods."
 ;  "json:string")
 
 (defun encode-rjson (object stream &optional (session (make-instance 'encoding-session)))
-  "Encodes an object in RJSON format to the given stream."
+  "Encodes an object in RJSON format to the given stream. Each call is
+   one self-contained message (its header carries every alloc the
+   content can reference), so SESSION state is reset first: reusing a
+   session must not leak earlier objects' allocs/refs into this one."
+  (setf (fill-pointer (session-history-vector session)) 0)
+  (clrhash (session-history session))
   (let* ((*encoding-session* session)
 	 ;; parenscript form (intermediate representation) of the object
 	 (ir-form (represent object)) 
@@ -209,13 +240,20 @@ represent-rjson methods."
 	 (alloc-forms (mapcar #'(lambda (entry)
 				  (declare (type history-entry entry))
 				  `(,*allocation-identifier* ,(entry-reftag entry)
-                                                             ,(rjson-type (entry-object entry))
+                                                             ,(entry-type entry)
                                                              (create ,@(rjson-allocation-arguments (entry-object entry)))))
 			      multiref-entries))
-	 ;; parenscript forms for initializing multiply-referenced objects
+	 ;; parenscript forms for initializing multiply-referenced objects.
+	 ;; String entries initialize FIRST: a container init copies its
+	 ;; members' current values, and a JS string is immutable, so a
+	 ;; shared long string nested in a shared container used to be
+	 ;; captured as the empty placeholder and decode as "".
 	 (init-forms (mapcar #'(lambda (entry)
 				  `(,*initialization-identifier* ,(entry-reftag entry) ,(entry-paren-form entry)))
-			     multiref-entries)))
+			     (stable-sort (copy-list multiref-entries)
+					  (lambda (a b)
+					    (and (stringp (entry-object a))
+						 (not (stringp (entry-object b)))))))))
     ;; serialize the parenscript forms to 
     (fast-encode `(create
 		   :header (create
@@ -240,6 +278,54 @@ represent-rjson methods."
     (object . fast-encode-object)
     (rjson-xref . fast-encode-xref)))
 
+(defun %write-json-string (s stream)
+  "Write S as a JSON string in one pass, with the escapes cl-json
+   uses (byte-identical for BMP text — the golden suite pins this),
+   except astral codes become UTF-16 surrogate pairs: cl-json emits
+   one \\u escape holding the raw code point (e.g. \\u1F30D), which
+   strict parsers read as U+1F30 plus a literal 'D'. The old shape
+   scanned every string twice (astral check, then cl-json)."
+  (write-char #\" stream)
+  (loop for ch across s
+        for code = (char-code ch)
+        do (cond ((char= ch #\") (write-string "\\\"" stream))
+                 ((char= ch #\\) (write-string "\\\\" stream))
+                 ((char= ch #\/) (write-string "\\/" stream))
+                 ((char= ch #\Backspace) (write-string "\\b" stream))
+                 ((char= ch #\Page) (write-string "\\f" stream))
+                 ((char= ch #\Newline) (write-string "\\n" stream))
+                 ((char= ch #\Return) (write-string "\\r" stream))
+                 ((char= ch #\Tab) (write-string "\\t" stream))
+                 ((<= #x20 code #x7e) (write-char ch stream))
+                 ((<= code #xffff)
+                  (format stream "\\u~4,'0x" code))
+                 (t (let ((v (- code #x10000)))
+                      (format stream "\\u~4,'0x\\u~4,'0x"
+                              (+ #xd800 (ash v -10))
+                              (+ #xdc00 (logand v #x3ff)))))))
+  (write-char #\" stream)
+  (values))
+
+(defun %write-json-number (n stream)
+  "Write number N as a JSON number. Non-finite floats have no JSON
+   representation and signal (cl-json used to print Lisp reader
+   syntax like #.DOUBLE-FLOAT-POSITIVE-INFINITY). Ratios print at
+   double precision instead of cl-json's single-float coercion,
+   which turned 1000000001/1000000000 into 1.0."
+  (typecase n
+    (integer (json::encode-json n stream))
+    (ratio (json::encode-json
+            (handler-case (coerce n 'double-float)
+              (floating-point-overflow ()
+                (error "Ratio ~s is too large to encode as a JSON number" n)))
+            stream))
+    (float (when (or (/= n n)
+                     #+sbcl (sb-ext:float-infinity-p n))
+             (error "Cannot encode non-finite float ~s as JSON" n))
+           (json::encode-json n stream))
+    (t (error "Cannot encode number ~s as JSON" n)))
+  (values))
+
 (defun fast-encode (form stream)
   "Encodes a parenscript form into javascript-compatable notation.
 This take place after the initial history bookeeping has been performed."
@@ -255,6 +341,13 @@ This take place after the initial history bookeeping has been performed."
 	     (encoder
 	      (apply encoder stream (cdr form)))
 	     (t (fast-encode-funcall stream (car form) (cdr form))))))
+    ((stringp form) (%write-json-string form stream))
+    ((numberp form) (%write-json-number form stream))
+    ((eq form t) (write-string "true" stream))
+    ((null form) (write-string "null" stream))
+    ;; PS:FALSE used to fall through to cl-json, which stringified the
+    ;; symbol: the wire got "false" (a string) instead of false.
+    ((eq form 'ps:false) (write-string "false" stream))
     (t (json::encode-json form stream))))
 
 (defun fast-encode-array (stream forms)
@@ -312,7 +405,7 @@ and the stream to write to."
 (defun fast-encode-xref (stream reftag)
   "Serializes an intermediary RJSON-XREF form into javascript."
   (let* ((entry (aref (session-history-vector *encoding-session*) reftag))
-	 (type (rjson-type (entry-object entry))))
+	 (type (entry-type entry)))
     (declare (type history-entry entry))
     (with-accessors ((refcount entry-refcount)
 		     (reftag entry-reftag)
@@ -324,7 +417,11 @@ and the stream to write to."
       ;; byte-identical (same name bytes, parens and comma separators
       ;; as fast-encode-funcall), minus ~6 conses per referenced node.
       (cond
-	((and (= 1 refcount) type (not (= 5 (mismatch "json:" type))))
+	;; (MISMATCH "json:" TYPE) returns NIL when TYPE is exactly
+	;; "json:", and (= 5 NIL) signalled; test the prefix directly.
+	((and (= 1 refcount) type
+	      (not (and (>= (length type) 5)
+			(string= "json:" type :end2 5))))
 	 (%write-func-name stream *construction-identifier*)
 	 (write-char #\( stream)
 	 (fast-encode type stream)

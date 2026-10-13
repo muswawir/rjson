@@ -30,7 +30,10 @@ not pay it). Output bytes are golden-locked in test/all-tests.lisp.
   to their own in-progress entry.
 - `history-entry` is a struct with the historical accessor names
   (`entry-object`, `entry-paren-form`, `entry-refcount`,
-  `entry-reftag`); construct with `%make-history-entry`.
+  `entry-reftag`, `entry-type`); construct with `%make-history-entry`.
+  `entry-type` caches `rjson-type` of the object, computed once at
+  registration — the serializer used to re-run that CLOS dispatch
+  for every node that referenced the object.
 - `*rjson-forms*` stays the single dispatch table for `fast-encode`
   operators (it is user-extensible: new operators work without
   touching the encoder).
@@ -41,7 +44,10 @@ not pay it). Output bytes are golden-locked in test/all-tests.lisp.
 `rjson-type` / `rjson-type-of-class` / `rjson-allocation-arguments` /
 `xref-p`. Custom `represent-rjson` methods must call `represent`
 (not `represent-rjson`) on referenced objects so cross-references
-register.
+register. `rjson-type` must be a pure function of the object: it is
+called once per xref-able object per encode and cached on the
+history entry (see above), so it must not mutate or depend on
+encode progress.
 
 ## Macro policy
 

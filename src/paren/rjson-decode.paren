@@ -28,9 +28,32 @@ keys and values, and returns a fully-constructed object."
 (rjtype "rjson:date"
         :construct-fn (lambda (obj) (new (jsns::-Date (@ obj "rfc1123")))))
 
-;(rjtype "json:array" 
-;        :alloc-fn (lambda () (new (jsns::-array)))
-;        :init-fn (lambda (obj)  )
+;; The encoder's natural types. Without these, RJALLOC threw "No entry
+;; in type table" for every multi-referenced (shared/cyclic) array,
+;; string or object the encoder itself produced.
+(rjtype "json:array"
+        :alloc-fn (lambda () (array))
+        :init-fn (lambda (obj data)
+                   (dotimes (i (getprop data 'length))
+                     (chain obj (push (aref data i))))
+                   obj))
+
+(rjtype "json:string"
+        :alloc-fn (lambda () "")
+        :init-fn (lambda (obj data) data))
+
+(rjtype "json:object"
+        :alloc-fn (lambda () (create))
+        :init-fn (lambda (obj data)
+                   (let ((keys (chain jsns::-Object (keys data))))
+                     (dotimes (i (getprop keys 'length))
+                       (let ((k (aref keys i)))
+                         (setf (getprop obj k) (getprop data k)))))
+                   obj))
+
+(rjtype "json:number"
+        :alloc-fn (lambda () 0)
+        :init-fn (lambda (obj data) data))
 
 (defun decode-rjson (rjson-text &key (xref-table (create)) )
   "Decodes a string of encoded RJSON and returns the content.  
@@ -45,8 +68,14 @@ code."
 	      (setf (getprop tag-to-type tag) type)
 	      (let ((table-entry (getprop *type-table* type)))
 		(if table-entry
-		    (setf (getprop xref-table tag)
-			  (apply (getprop table-entry 'alloc) rest))
+		    ;; A construct-only type (e.g. rjson:date) has no
+		    ;; alloc: applying NIL used to crash the decode with
+		    ;; a raw TypeError.
+		    (if (getprop table-entry 'alloc)
+			(setf (getprop xref-table tag)
+			      (apply (getprop table-entry 'alloc) rest))
+			(ps:throw (+ "Type " type
+				     " cannot be multiply referenced (no alloc function)")))
 		    (ps:throw (+ "No entry in type table for type " type))))))
 	   (jsns::rjconstruct
 	    (lambda (type alloc-arg arg-obj)
@@ -62,11 +91,12 @@ code."
 	   (jsns::rjinit
 	    (lambda (tag init-obj)
 	      (let ((alloced-object (getprop xref-table tag)))
-		(setf (getprop xref-table tag)
-		      (or (funcall (getprop *type-table* (getprop tag-to-type tag) 'init)
-				   alloced-object
-				   init-obj)
-			  alloced-object)))))
+		(let ((init (getprop *type-table* (getprop tag-to-type tag) 'init)))
+		  (setf (getprop xref-table tag)
+			(if init
+			    (or (funcall init alloced-object init-obj)
+				alloced-object)
+			    alloced-object))))))
 	   (jsns::rjdecl
 	    (lambda (tag value) (setf (getprop xref-table tag) value)))
 	   (jsns::rjref (lambda (tag) (getprop xref-table tag))))
